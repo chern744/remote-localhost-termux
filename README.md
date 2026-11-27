@@ -84,7 +84,8 @@ editing routes in the dashboard.
 ```
 rlh [options]
 
-  --host <host>            server host or IP
+  --host <host>            server host or IP; host:port, tcp://host:port and pasted
+                         dashboard URLs (http://ip:8787) are accepted too
   --port <port>            tunnel port, default 8788
   --token <token>          auth token
   --config <file>          default ~/.config/rlh/config.json (or $RLH_CONFIG)
@@ -121,6 +122,7 @@ Command-line flags win over the file. Nothing else is stored; the token is the o
 | Symptom | Fix |
 | --- | --- |
 | `cannot connect` / timeout | PC server not running, wrong `--host`, firewall blocking 8788, or phone on a different network |
+| `cannot connect: [Errno 7] No address associated with hostname` | a stray port or colon in the host (`192.168.1.105:8787`, or a trailing `:`); use `--host 192.168.1.105 --port 8788`. 1.0.1+ strips `http://`, `host:port` and a trailing `:` for you |
 | `connection rejected: invalid token` | re-run `install.sh` with the current token |
 | `cannot listen on 127.0.0.1:1001` | another app on the phone owns that port — remove the duplicate route or pick another port |
 | Connects, but the request fails instantly | nothing is listening on the PC-side target port for that route |

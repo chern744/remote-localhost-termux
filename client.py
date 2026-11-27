@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 PROTOCOL_VERSION = 1
 
 HELLO, WELCOME, OPEN, DATA, END, RESET, PING, PONG, ROUTES, STATUS = range(1, 11)
@@ -126,6 +126,69 @@ def human_bytes(count):
     if count < 1024 * 1024:
         return f"{count / 1024:.1f} KB"
     return f"{count / (1024 * 1024):.1f} MB"
+
+
+def split_host_port(value):
+    """Split host input into (host, port).
+
+    Accepts "192.168.1.105", "192.168.1.105:8788", "http://192.168.1.105:8787/",
+    "[fd00::1]:8788" and a bare IPv6 literal such as "fd00::1". A trailing colon
+    is dropped, which is what a half-pasted "ip:port" usually leaves behind.
+
+    An http(s) URL is assumed to be the dashboard address, so its port is
+    ignored; "tcp://host:port" keeps the port because that is the tunnel.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return "", None
+
+    lowered = text.lower()
+    dashboard_url = False
+    for scheme in ("http://", "https://", "tcp://"):
+        if lowered.startswith(scheme):
+            dashboard_url = scheme != "tcp://"
+            text = text[len(scheme):]
+            break
+    text = text.split("/", 1)[0].strip()
+    if not text:
+        return "", None
+
+    host, port = _split(text)
+    if dashboard_url:
+        port = None
+    return host, port
+
+
+def _split(text):
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            raise ValueError(f"{text!r} is missing the closing ']'")
+        host = text[1:end].strip()
+        rest = text[end + 1:].strip()
+        if rest and not rest.startswith(":"):
+            raise ValueError(f"unexpected text after the IPv6 address: {rest!r}")
+        return host, port_or_none(rest[1:] if rest else "")
+
+    # A single colon means host:port; two or more is a bare IPv6 literal.
+    if text.count(":") == 1:
+        host, _, port = text.partition(":")
+        return host.strip(), port_or_none(port)
+
+    return text, None
+
+
+def port_or_none(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        port = int(text)
+    except ValueError as exc:
+        raise ValueError(f"{text!r} is not a port number") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is out of range (1-65535)")
+    return port
 
 
 def platform_name():
@@ -467,9 +530,22 @@ class Tunnel:
 
     def _connect(self):
         self.log.dim(f"connecting to {self.opts.host}:{self.opts.port} ...")
-        sock = socket.create_connection(
-            (self.opts.host, self.opts.port), timeout=CONNECT_TIMEOUT
-        )
+        try:
+            sock = socket.create_connection(
+                (self.opts.host, self.opts.port), timeout=CONNECT_TIMEOUT
+            )
+        except socket.gaierror as exc:
+            raise ConnectionError(
+                f"cannot resolve {self.opts.host!r} ({exc.strerror or exc}). "
+                f"Pass just the host or IP, for example --host 192.168.1.105 --port 8788"
+            ) from exc
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise ConnectionError(
+                f"cannot reach {self.opts.host}:{self.opts.port} ({detail}). "
+                f"Check that the PC server is running and that its firewall allows "
+                f"port {self.opts.port}"
+            ) from exc
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(HANDSHAKE_TIMEOUT)
         reader = FrameReader(sock)
@@ -805,7 +881,10 @@ def build_parser():
             "the route table comes from the server dashboard."
         ),
     )
-    parser.add_argument("--host", help="server host name or IP")
+    parser.add_argument(
+        "--host",
+        help="server host or IP; host:port and URLs are accepted (e.g. 192.168.1.105)",
+    )
     parser.add_argument("--port", type=int, help="tunnel port (default 8788)")
     parser.add_argument("--token", help="authentication token")
     parser.add_argument(
@@ -842,12 +921,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     stored = load_config(args.config)
 
-    host = args.host or stored.get("host")
+    raw_host = args.host if args.host is not None else stored.get("host")
+    try:
+        host, host_port = split_host_port(raw_host)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     token = args.token or stored.get("token")
     try:
-        port = args.port or int(stored.get("port") or 8788)
+        stored_port = int(stored.get("port") or 8788)
     except (TypeError, ValueError):
         parser.error("the config file has an invalid port")
+    port = args.port or host_port or stored_port
 
     bind = args.bind or stored.get("bind") or "127.0.0.1"
     name = args.name or stored.get("name") or socket.gethostname()
@@ -858,6 +943,11 @@ def main(argv=None):
         parser.error(f"no token; pass --token or create {args.config}")
     if not 1 <= port <= 65535:
         parser.error("port must be between 1 and 65535")
+    if host_port and args.port and host_port != args.port:
+        print(
+            f"note: using tunnel port {args.port} (--port) instead of {host_port} from --host",
+            file=sys.stderr,
+        )
 
     routes = None
     if args.route:
